@@ -401,6 +401,9 @@ class HighResRunnerSuite:
         self.stats_lock = threading.Lock()
         self.report_rows: List[Dict[str, Any]] = []
         self.report_lock = threading.Lock()
+        self.stop_event = threading.Event()   # set on Ctrl+C: workers skip remaining images
+        self.progress_lock = threading.Lock()
+        self.progress_file: Optional[Path] = None
         self.model_lock = threading.Lock()
         self.sr_lock = threading.Lock()  # guards the shared GFPGAN restorer only
 
@@ -2090,6 +2093,49 @@ class HighResRunnerSuite:
         return True
 
     def process_image(self, img_path: Path) -> None:
+        if self.stop_event.is_set():
+            return
+        self._process_image_inner(img_path)
+        if not self.stop_event.is_set():
+            self._mark_done([img_path])
+
+    # --- Resume support: append-only checkpoint of fully processed images ---
+    def _mark_done(self, paths: List[Path]) -> None:
+        if self.progress_file is None:
+            return
+        with self.progress_lock:
+            try:
+                with open(self.progress_file, "a", encoding="utf-8") as f:
+                    for p in paths:
+                        f.write(str(p) + "\n")
+            except OSError:
+                pass
+
+    def _load_done(self, input_folder: Path) -> set:
+        """Read the checkpoint; returns the set of finished image paths (as
+        strings). Empty if there is no checkpoint or it belongs to another input."""
+        pf = self.progress_file
+        if pf is None or not pf.exists():
+            return set()
+        try:
+            lines = pf.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return set()
+        if not lines or lines[0] != f"# input={input_folder}":
+            return set()
+        return set(lines[1:])
+
+    def _load_previous_report(self) -> List[Dict[str, Any]]:
+        rp = self.output_folder / "runner_crop_report.csv"
+        if not rp.exists():
+            return []
+        try:
+            with open(rp, newline="", encoding="utf-8-sig") as f:
+                return list(csv.DictReader(f))
+        except OSError:
+            return []
+
+    def _process_image_inner(self, img_path: Path) -> None:
         """Single-image path: read, run inference, then hand off to the shared
         result-processing logic. Used when batch_size <= 1."""
         try:
@@ -2738,6 +2784,33 @@ class HighResRunnerSuite:
         if bool(self.cfg["debug"].get("save_rejects", False)):
             ensure_dir(self.rejects_folder)
 
+        # --- Resume / restart ---
+        self.progress_file = self.output_folder / "_progress_stage6.txt"
+        previous_rows: List[Dict[str, Any]] = []
+        done = self._load_done(input_folder)
+        if done:
+            remaining = sum(1 for p in imgs if str(p) not in done)
+            print(f"\n[RESUME] Found an interrupted run: {len(done)} of {len(imgs)} images already processed, {remaining} left.")
+            try:
+                ans = input("Continue where you stopped (C) or start over (S)? [C/s]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = "c"
+            if ans in ("s", "n", "v", "new", "restart", "neu"):
+                done = set()
+                print("Starting from the beginning (existing crops are overwritten).")
+            else:
+                imgs = [p for p in imgs if str(p) not in done]
+                previous_rows = self._load_previous_report()
+                print(f"Continuing with the remaining {len(imgs)} images.")
+        if not done:
+            try:
+                self.progress_file.write_text(f"# input={input_folder}\n", encoding="utf-8")
+            except OSError:
+                self.progress_file = None
+        if not imgs:
+            print("\n[NOTE] Everything was already processed.")
+            return
+
         print("\n" + "=" * 72)
         print("HighRes Runner Suite - Stage 6 HighRes Plus")
         print("=" * 72)
@@ -2771,60 +2844,89 @@ class HighResRunnerSuite:
             print("[INFO] OpenVINO backend detected -- forcing batch_size=1 (static model shape).")
             batch_size = 1
 
-        if batch_size <= 1:
-            # Classic per-image path: one YOLO call per image, parallelized via threads.
-            if workers == 1:
-                iterator = tqdm(imgs, total=len(imgs), desc="Runner-Crops") if tqdm is not None else imgs
-                for img_path in iterator:
-                    self.process_image(img_path)
+        try:
+            if batch_size <= 1:
+                # Classic per-image path: one YOLO call per image, parallelized via threads.
+                if workers == 1:
+                    iterator = tqdm(imgs, total=len(imgs), desc="Runner-Crops") if tqdm is not None else imgs
+                    for img_path in iterator:
+                        self.process_image(img_path)
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as ex:
+                        iterator = ex.map(self.process_image, imgs)
+                        if tqdm is not None:
+                            list(tqdm(iterator, total=len(imgs), desc="Runner-Crops"))
+                        else:
+                            list(iterator)
             else:
-                with ThreadPoolExecutor(max_workers=workers) as ex:
-                    iterator = ex.map(self.process_image, imgs)
-                    if tqdm is not None:
-                        list(tqdm(iterator, total=len(imgs), desc="Runner-Crops"))
-                    else:
-                        list(iterator)
-        else:
-            # Batched + prefetching path: a background producer thread reads and
-            # decodes upcoming batches (CPU/I/O-bound) into a bounded queue while
-            # the main thread keeps the GPU fed with batched YOLO calls. This
-            # overlaps image I/O with inference instead of letting the GPU idle
-            # between bursts. Per-image post-processing (crop/score/write) is
-            # fanned out to post_pool so it overlaps with the *next* batch's
-            # inference too.
-            batches = [imgs[i:i + batch_size] for i in range(0, len(imgs), batch_size)]
-            progress = tqdm(total=len(imgs), desc="Runner-Crops") if tqdm is not None else None
-            post_pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
-            read_pool = ThreadPoolExecutor(max_workers=workers)
-            # Prefetch depth keeps batches pre-decoded so the GPU is less likely
-            # to stall waiting for I/O; the auto-tuner lowers it on low-RAM
-            # machines so high-res batches don't blow the memory budget.
-            prefetch_maxsize = max(1, int(self.cfg["performance"].get("prefetch_maxsize", 4)))
-            batch_queue: "queue.Queue" = queue.Queue(maxsize=prefetch_maxsize)
-            producer = threading.Thread(
-                target=self._prefetch_batches,
-                args=(batches, read_pool, batch_queue),
-                daemon=True,
-            )
-            try:
-                producer.start()
-                while True:
-                    item = batch_queue.get()
-                    if item is None:
-                        break
-                    valid_paths, images = item
-                    self._run_batch_inference(valid_paths, images, post_pool=post_pool)
+                # Batched + prefetching path: a background producer thread reads and
+                # decodes upcoming batches (CPU/I/O-bound) into a bounded queue while
+                # the main thread keeps the GPU fed with batched YOLO calls. This
+                # overlaps image I/O with inference instead of letting the GPU idle
+                # between bursts. Per-image post-processing (crop/score/write) is
+                # fanned out to post_pool so it overlaps with the *next* batch's
+                # inference too.
+                batches = [imgs[i:i + batch_size] for i in range(0, len(imgs), batch_size)]
+                progress = tqdm(total=len(imgs), desc="Runner-Crops") if tqdm is not None else None
+                post_pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+                read_pool = ThreadPoolExecutor(max_workers=workers)
+                # Prefetch depth keeps batches pre-decoded so the GPU is less likely
+                # to stall waiting for I/O; the auto-tuner lowers it on low-RAM
+                # machines so high-res batches don't blow the memory budget.
+                prefetch_maxsize = max(1, int(self.cfg["performance"].get("prefetch_maxsize", 4)))
+                batch_queue: "queue.Queue" = queue.Queue(maxsize=prefetch_maxsize)
+                producer = threading.Thread(
+                    target=self._prefetch_batches,
+                    args=(batches, read_pool, batch_queue),
+                    daemon=True,
+                )
+                try:
+                    producer.start()
+                    while True:
+                        item = batch_queue.get()
+                        if item is None:
+                            break
+                        valid_paths, images = item
+                        if self.stop_event.is_set():
+                            continue  # drain the queue so the producer can finish
+                        self._run_batch_inference(valid_paths, images, post_pool=post_pool)
+                        if not self.stop_event.is_set():
+                            self._mark_done(valid_paths)
+                        if progress is not None:
+                            progress.update(len(valid_paths))
+                except KeyboardInterrupt:
+                    self.stop_event.set()
+                    # drain so a blocked producer can exit
+                    while producer.is_alive():
+                        try:
+                            batch_queue.get(timeout=0.2)
+                        except queue.Empty:
+                            pass
+                finally:
+                    producer.join()
+                    read_pool.shutdown(wait=True)
+                    if post_pool is not None:
+                        post_pool.shutdown(wait=True)
                     if progress is not None:
-                        progress.update(len(valid_paths))
-            finally:
-                producer.join()
-                read_pool.shutdown(wait=True)
-                if post_pool is not None:
-                    post_pool.shutdown(wait=True)
-                if progress is not None:
-                    progress.close()
+                        progress.close()
 
+        except KeyboardInterrupt:
+            self.stop_event.set()
+        if self.stop_event.is_set():
+            print("\n[STOP] Interrupted. Finishing in-flight images and saving progress ...")
+
+        if previous_rows:
+            new_imgs = {str(r.get("image")) for r in self.report_rows}
+            self.report_rows = [r for r in previous_rows if r.get("image") not in new_imgs] + self.report_rows
         report_path = self._write_report_csv()
+        if self.stop_event.is_set():
+            print("[STOP] Progress saved. Start the script again and choose C to continue.")
+            return
+        if self.progress_file is not None:
+            try:
+                self.progress_file.unlink()   # run finished: no resume needed
+            except OSError:
+                pass
         print("\n" + "=" * 72)
         print("REPORT")
         print("=" * 72)
