@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 
 BASICSR_VERSION = "1.4.2"
-OPENCV_SPEC = "opencv-contrib-python>=4.10,<4.12"
+OPENCV_SPEC = "opencv-contrib-python>=4.10"
 # Runtime deps of basicsr/realesrgan/gfpgan/facexlib EXCEPT opencv-python. The four
 # packages are installed with --no-deps so pip never pulls in a second OpenCV
 # (which would also fail to replace cv2 while the suite has it loaded on Windows).
