@@ -2050,7 +2050,36 @@ class HighResRunnerSuite:
         if not ok:
             return None
         self._copy_exif_without_orientation(src_path, out_path, (final.shape[1], final.shape[0]))
+        if not self._jpeg_intact(out_path):
+            # Damaged after the EXIF step (or a failed write): rewrite once without EXIF.
+            self._warn_once("jpeg-verify", f"{out_path.name} was damaged after writing; rewrote it without EXIF")
+            ok = cv2.imwrite(str(out_path), final, [cv2.IMWRITE_JPEG_QUALITY, int(iq.get("jpeg_quality", 95))])
+            if not ok or not self._jpeg_intact(out_path):
+                self._warn_once("jpeg-verify-fail", f"could not write a valid JPEG for {out_path.name} (disk or antivirus/sync lock?)")
+                try:
+                    out_path.unlink()
+                except OSError:
+                    pass
+                self._inc("write_failed")
+                return None
         return out_path
+
+    @staticmethod
+    def _jpeg_intact(path: Path) -> bool:
+        """Cheap integrity check: non-trivial size, SOI/EOI markers present, header parses."""
+        try:
+            with open(path, "rb") as f:
+                head = f.read(2)
+                f.seek(-2, os.SEEK_END)
+                tail = f.read(2)
+            if head != b"\xff\xd8" or tail != b"\xff\xd9":
+                return False
+            from PIL import Image
+            with Image.open(path) as im:
+                im.verify()
+            return True
+        except Exception:
+            return False
 
     def _save_reject_crop(self, img: Any, crop_box: Optional[Box], src_path: Path, idx: int, reason: str) -> str:
         if not bool(self.cfg["debug"].get("save_rejects", False)) or crop_box is None:
