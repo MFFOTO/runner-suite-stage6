@@ -739,7 +739,9 @@ class HighResRunnerSuite:
             # opt-in lever (the profile below prints the VRAM-based suggestion).
             ("performance", "batch_size"): 1,
             ("performance", "prefetch_maxsize"): 4 if ram >= 24 else 2,
-            ("image_quality", "enable_fsrcnn"): (cores >= 8) and not is_arm,
+            # FSRCNN is a (small) AI model; off unless explicitly set to true, so
+            # Premium crops never get invented pixels by default.
+            ("image_quality", "enable_fsrcnn"): False,
             ("image_quality", "ai_upscaling_limit"): 1200 if cores >= 16 else (800 if cores >= 8 else 500),
         }
 

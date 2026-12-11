@@ -79,7 +79,7 @@
   },
   "image_quality": {
     "target_height": 4000,
-    "enable_fsrcnn": "auto",
+    "enable_fsrcnn": false,
     "ai_upscaling_limit": "auto",
     "fsrcnn_model_path": "FSRCNN_x3.pb",
     "auto_download_fsrcnn": true,
