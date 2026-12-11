@@ -23,7 +23,7 @@
     "min_height_ratio": 0.15,
     "min_box_height_px": 220,
     "conf_threshold": 0.33,
-    "keypoint_conf": 0.30,
+    "keypoint_conf": 0.3,
     "min_keypoints": 4,
     "require_frontal_face": false,
     "min_sharpness_threshold": 80,
@@ -34,7 +34,7 @@
   },
   "full_frame_runner": {
     "enabled": true,
-    "trigger_box_height_ratio": 0.70,
+    "trigger_box_height_ratio": 0.7,
     "trigger_box_area_ratio": 0.34,
     "bypass_safe_zone": true,
     "bypass_min_keypoints": true,
@@ -109,12 +109,12 @@
     "ideal_runner_height_px": 700,
     "ideal_confidence": 0.65,
     "weights": {
-      "sharpness": 0.30,
+      "sharpness": 0.3,
       "center": 0.12,
       "size": 0.16,
       "keypoints": 0.12,
       "isolation": 0.08,
-      "confidence": 0.10,
+      "confidence": 0.1,
       "fence_free": 0.12
     }
   },
@@ -134,5 +134,12 @@
     "min_image_sharpness": 50.0,
     "min_image_brightness": 30.0,
     "max_image_brightness": 230.0
+  },
+  "borderline_ai": {
+    "enabled": true,
+    "min_sharpness": 225,
+    "folder": "A_Premium_KI",
+    "file_tag": "KI",
+    "protect_bib": true
   }
 }

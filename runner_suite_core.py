@@ -339,6 +339,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "save_rejects": False,
         "rejects_folder": "_rejects_stage6",
     },
+    # Borderline runners -- just under the hard sharpness line -- get a second
+    # chance through AI upscaling (Real-ESRGAN, CUDA GPU only). The bib region is
+    # put back from the honest (non-AI) version so the number is never altered.
+    # Results go to their own folder, never mixed with real Premium crops.
+    "borderline_ai": {
+        "enabled": True,
+        "min_sharpness": 225,          # band: min_sharpness .. selection_filters.min_sharpness_threshold
+        "folder": "A_Premium_KI",
+        "file_tag": "KI",
+        "protect_bib": True,
+    },
     "pre_check": {
         "enabled": True,
         "min_image_sharpness": 50.0,
@@ -382,6 +393,7 @@ class HighResRunnerSuite:
             "images_with_person": 0,
             "processed_crops": 0,
             "quality_premium": 0,
+            "quality_premium_ai": 0,
             "quality_good": 0,
             "quality_review": 0,
             "no_person": 0,
@@ -422,6 +434,9 @@ class HighResRunnerSuite:
         self._realesrgan = None
         self._realesrgan_lock = threading.Lock()
         self._realesrgan_scale = 4
+        # Separate handle for the borderline-AI pass, so loading the model for it
+        # never turns on AI upscaling of ordinary (Premium) crops.
+        self._borderline_sr = None
 
         # GFPGAN face restorer for the "upscale+face" enhance mode (shares the
         # Real-ESRGAN lock so GPU work stays serialized). None unless loaded.
@@ -1023,7 +1038,9 @@ class HighResRunnerSuite:
         missing -> leave self._realesrgan = None and the pipeline falls back to
         FSRCNN, then Lanczos. Never fatal."""
         iq = self.cfg["image_quality"]
-        if str(iq.get("upscaler", "fsrcnn")).lower() != "realesrgan":
+        want_main = str(iq.get("upscaler", "fsrcnn")).lower() == "realesrgan"
+        want_borderline = bool(self.cfg.get("borderline_ai", {}).get("enabled", False))
+        if not want_main and not want_borderline:
             return
         try:
             import torch  # type: ignore
@@ -1031,7 +1048,10 @@ class HighResRunnerSuite:
         except Exception:
             cuda = False
         if not cuda:
-            print("[WARN] Real-ESRGAN requested but no CUDA GPU -- using FSRCNN/Lanczos instead.")
+            if want_main:
+                print("[WARN] Real-ESRGAN requested but no CUDA GPU -- using FSRCNN/Lanczos instead.")
+            if want_borderline:
+                print("[INFO] borderline_ai: no CUDA GPU -- borderline runners are not AI-enhanced on this machine.")
             return
 
         # basicsr imports torchvision.transforms.functional_tensor, which newer
@@ -1073,7 +1093,7 @@ class HighResRunnerSuite:
                 tile = 0 if vram_gb >= 10 else 256
             else:
                 tile = int(tile_cfg)
-            self._realesrgan = RealESRGANer(
+            sr_obj = RealESRGANer(
                 scale=4,
                 model_path=str(model_path),
                 model=net,
@@ -1089,11 +1109,16 @@ class HighResRunnerSuite:
             # conv. Same results, less overhead. conv picks the layout from the
             # weights, so converting the model is enough.
             try:
-                self._realesrgan.model = self._realesrgan.model.to(memory_format=torch.channels_last)
+                sr_obj.model = sr_obj.model.to(memory_format=torch.channels_last)
             except Exception as exc:
                 print(f"[WARN] channels_last not applied to Real-ESRGAN: {exc}")
+            if want_main:
+                self._realesrgan = sr_obj
+            if want_borderline:
+                self._borderline_sr = sr_obj
             tile_txt = "untiled" if tile == 0 else f"tile {tile}"
-            print(f"--- [AI PIXELS] Real-ESRGAN x4 loaded (GPU, {tile_txt}, channels_last) ---")
+            use_txt = " + ".join(t for t, on in (("upscaler", want_main), ("borderline", want_borderline)) if on)
+            print(f"--- [AI PIXELS] Real-ESRGAN x4 loaded (GPU, {tile_txt}, channels_last; for {use_txt}) ---")
         except Exception as exc:
             print(f"[WARN] Real-ESRGAN could not be loaded: {exc}; using FSRCNN/Lanczos.")
             self._realesrgan = None
@@ -1816,6 +1841,8 @@ class HighResRunnerSuite:
         return "reject"
 
     def _quality_folder_name(self, quality_class: str) -> str:
+        if quality_class == "premium_ai":
+            return str(self.cfg.get("borderline_ai", {}).get("folder", "A_Premium_KI"))
         return {
             "premium": "A_Premium",
             "good": "B_Good",
@@ -1939,6 +1966,160 @@ class HighResRunnerSuite:
         crop = self.sharpen_image(self.denoise_image(crop))
         return self.resize_final(crop, enhance_mode=enhance_mode)
 
+    def _trim_to_aspect(self, crop: Any) -> Tuple[Any, int, int]:
+        """Trim to the exact output aspect ratio; returns (crop, x0, y0) offsets."""
+        cp = self.cfg["crop"]
+        ratio = float(cp.get("aspect_ratio", 0.666))
+        h, w = crop.shape[:2]
+        x0 = y0 = 0
+        current_ratio = w / max(1.0, h)
+        if current_ratio > ratio:
+            new_w = max(1, int(round(h * ratio)))
+            x0 = max(0, (w - new_w) // 2)
+            crop = crop[:, x0:x0 + new_w]
+        elif current_ratio < ratio:
+            new_h = max(1, int(round(w / ratio)))
+            excess = h - new_h
+            # Bias the vertical trim toward the bottom so the head (upper third)
+            # is preserved rather than symmetrically clipped near frame edges.
+            top_frac = float(cp.get("vertical_trim_top_fraction", 0.25))
+            y0 = int(clamp(round(excess * top_frac), 0, max(0, excess)))
+            crop = crop[y0:y0 + new_h, :]
+        return crop, x0, y0
+
+    # ------------------------------------------------------------------
+    # Borderline AI (Real-ESRGAN on body/face, bib kept original)
+    # ------------------------------------------------------------------
+    def _bib_mask(self, kp: Any, person_box: Box, crop_box: Box, x0: int, y0: int,
+                  scale: float, out_w: int, out_h: int) -> Any:
+        """Float mask (1 = keep the original pixels) over the torso, where the bib
+        is pinned: shoulders down to below the hips, a little wider than the body.
+        Falls back to a torso estimate from the person box without keypoints."""
+        kc = float(self.cfg["selection_filters"].get("keypoint_conf", 0.30))
+
+        def pts(ids):
+            return [(float(kp[i][0]), float(kp[i][1])) for i in ids
+                    if kp is not None and i < len(kp) and float(kp[i][2]) > kc]
+
+        sh, hp = pts((5, 6)), pts((11, 12))
+        bx1, by1, bx2, by2 = person_box
+        if sh and hp:
+            xs = [p[0] for p in sh + hp]
+            top = min(p[1] for p in sh)
+            hip = max(p[1] for p in hp)
+            torso_h = max(1.0, hip - top)
+            width = max(max(xs) - min(xs), 0.25 * (bx2 - bx1))
+            rx1, rx2 = min(xs) - 0.25 * width, max(xs) + 0.25 * width
+            ry1, ry2 = top, hip + 0.45 * torso_h      # bibs can sit on the shorts
+        else:
+            bh, bw = by2 - by1, bx2 - bx1
+            rx1, rx2 = bx1 + 0.10 * bw, bx2 - 0.10 * bw
+            ry1, ry2 = by1 + 0.15 * bh, by1 + 0.68 * bh
+        ox, oy = crop_box[0] + x0, crop_box[1] + y0
+        X1, X2 = (rx1 - ox) * scale, (rx2 - ox) * scale
+        Y1, Y2 = (ry1 - oy) * scale, (ry2 - oy) * scale
+        feather = max(4.0, 0.012 * out_h)
+        mask = np.zeros((out_h, out_w), np.float32)
+        x1i, x2i = int(clamp(X1 - feather, 0, out_w)), int(clamp(X2 + feather, 0, out_w))
+        y1i, y2i = int(clamp(Y1 - feather, 0, out_h)), int(clamp(Y2 + feather, 0, out_h))
+        if x2i > x1i and y2i > y1i:
+            mask[y1i:y2i, x1i:x2i] = 1.0
+            mask = cv2.GaussianBlur(mask, (0, 0), feather / 2.0)
+            # the inner rectangle stays fully original; only the border fades
+            ix1, ix2 = int(clamp(X1, 0, out_w)), int(clamp(X2, 0, out_w))
+            iy1, iy2 = int(clamp(Y1, 0, out_h)), int(clamp(Y2, 0, out_h))
+            if ix2 > ix1 and iy2 > iy1:
+                mask[iy1:iy2, ix1:ix2] = 1.0
+        return mask
+
+    def _render_borderline_ai(self, crop: Any, kp: Any, person_box: Box, crop_box: Box) -> Optional[Any]:
+        iq = self.cfg["image_quality"]
+        bl = self.cfg.get("borderline_ai", {})
+        trimmed, x0, y0 = self._trim_to_aspect(crop)
+        th = trimmed.shape[0]
+        target_h = int(iq.get("target_height", 4000))
+        final_w = max(1, int(round(target_h * float(self.cfg["crop"].get("aspect_ratio", 0.666)))))
+        outscale = clamp(target_h / max(1, th), 1.0, 4.0)
+        try:
+            with self._realesrgan_lock:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        ai, _ = self._borderline_sr.enhance(trimmed, outscale=outscale)
+                    except RuntimeError as exc:
+                        if "out of memory" not in str(exc).lower() or getattr(self._borderline_sr, "tile_size", 0):
+                            raise
+                        import torch  # type: ignore
+                        torch.cuda.empty_cache()
+                        self._borderline_sr.tile_size = 256
+                        ai, _ = self._borderline_sr.enhance(trimmed, outscale=outscale)
+        except Exception as exc:
+            self._warn_once("borderline-ai", f"borderline AI enhancement failed ({exc}); those runners are skipped")
+            return None
+
+        def fit(im):
+            interp = cv2.INTER_AREA if im.shape[0] > target_h else cv2.INTER_LANCZOS4
+            return cv2.resize(im, (final_w, target_h), interpolation=interp)
+
+        ai = fit(ai)
+        if not bool(bl.get("protect_bib", True)):
+            return ai
+        real = fit(self.sharpen_image(trimmed, level=str(iq.get("premium_sharpening", "light"))))
+        mask = self._bib_mask(kp, person_box, crop_box, x0, y0, target_h / max(1, th), final_w, target_h)[..., None]
+        out = ai.astype(np.float32) * (1.0 - mask) + real.astype(np.float32) * mask
+        return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+    def _handle_borderline(self, img: Any, img_path: Path, i: int, kp: Any, person_box: Box,
+                           crop: Any, crop_box: Box, boxes: List[Box], conf: float, sharpness: float,
+                           is_full_frame: bool, base_row: Dict[str, Any]) -> bool:
+        """A runner just under the sharpness line. Kept only if everything except
+        focus is Premium-worthy (complete, no fence, score with sharpness taken as
+        excellent) -- then AI-enhanced into its own folder. Otherwise counted as
+        blurred, exactly as before."""
+        sf = self.cfg["selection_filters"]
+        h_img, w_img = img.shape[:2]
+
+        def drop(reason: str, **extra: Any) -> bool:
+            self._inc("blurred")
+            self._report({**base_row, "decision": "reject", "reason": reason,
+                          "sharpness": round(sharpness, 2), **extra})
+            return False
+
+        if bool(self.cfg.get("completeness_guard", {}).get("enabled", True)) and not is_full_frame:
+            comp = self._assess_completeness(kp, person_box, (h_img, w_img))
+            if not comp["ok_for_premium"]:
+                return drop("blurred_borderline_partial")
+        fence_info = self.detect_fence(crop, crop_box, person_box)
+        if bool(sf.get("hard_reject_fence", True)) and bool(fence_info.get("fence_detected", False)):
+            return drop("blurred_borderline_fence")
+        score, quality_class, details = self.calculate_quality_score(
+            img=img, crop_box=crop_box, person_box=person_box, kp=kp, boxes=boxes,
+            current_idx=i, sharpness=float(self.cfg["quality_scoring"].get("excellent_sharpness", 350)),
+            conf=conf, fence_info=fence_info, is_full_frame=is_full_frame)
+        # ^ scored as if it were sharp: focus is what the AI pass addresses, so the
+        #   question is whether framing, size, isolation etc. are Premium-worthy.
+        if quality_class != "premium":
+            return drop("blurred_borderline_score", quality_score=score)
+        final = self._render_borderline_ai(crop, kp, person_box, crop_box)
+        if final is None:
+            return drop("blurred_borderline_ai_failed")
+        tag = str(self.cfg.get("borderline_ai", {}).get("file_tag", "KI"))
+        out_path = self.write_output(img_path, i, final, sharpness, conf, score, "premium_ai",
+                                     suffix=f"{tag}-runner")
+        if out_path is None:
+            self._inc("write_failed")
+            self._report({**base_row, "decision": "reject", "reason": "write_failed"})
+            return False
+        self._inc("processed_crops")
+        self._inc("quality_premium_ai")
+        details.update({"quality_class": "premium_ai", "ai_enhanced": True,
+                        "bib_protected": bool(self.cfg.get("borderline_ai", {}).get("protect_bib", True))})
+        self._report({**base_row, "decision": "accept", "reason": "borderline_ai",
+                      "sharpness": round(sharpness, 2), **details,
+                      "crop_x1": round(crop_box[0], 1), "crop_y1": round(crop_box[1], 1),
+                      "crop_x2": round(crop_box[2], 1), "crop_y2": round(crop_box[3], 1),
+                      "output_path": str(out_path)})
+        return True
+
     def resize_final(self, crop: Any, enhance_mode: str = "upscale") -> Any:
         iq = self.cfg["image_quality"]
         cp = self.cfg["crop"]
@@ -1960,20 +2141,7 @@ class HighResRunnerSuite:
         # but clamps to the image bounds near the edges, so a crop can arrive a
         # little off-ratio; trim the excess (mostly padding) rather than
         # distorting the runner.
-        h, w = crop.shape[:2]
-        current_ratio = w / max(1.0, h)
-        if current_ratio > ratio:
-            new_w = max(1, int(round(h * ratio)))
-            x0 = max(0, (w - new_w) // 2)
-            crop = crop[:, x0:x0 + new_w]
-        elif current_ratio < ratio:
-            new_h = max(1, int(round(w / ratio)))
-            excess = h - new_h
-            # Bias the vertical trim toward the bottom so the head (upper third)
-            # is preserved rather than symmetrically clipped near frame edges.
-            top_frac = float(cp.get("vertical_trim_top_fraction", 0.25))
-            y0 = int(clamp(round(excess * top_frac), 0, max(0, excess)))
-            crop = crop[y0:y0 + new_h, :]
+        crop, _, _ = self._trim_to_aspect(crop)
 
         final_w = max(1, int(round(target_h * ratio)))
         interpolation = cv2.INTER_AREA if crop.shape[0] > target_h else cv2.INTER_LANCZOS4
@@ -2099,7 +2267,6 @@ class HighResRunnerSuite:
                     out_path.unlink()
                 except OSError:
                     pass
-                self._inc("write_failed")
                 return None
         return out_path
 
@@ -2409,6 +2576,12 @@ class HighResRunnerSuite:
                 sharpness_box = None if (fast and use_subject) else self.get_sharpness_score(sharp_roi)
                 sharp_subject = self.get_subject_sharpness(img, kp, person_box)
                 sharpness = sharp_subject if use_subject else sharpness_box
+                if (sharpness < min_sharp and getattr(self, "_borderline_sr", None) is not None
+                        and sharpness >= float(self.cfg.get("borderline_ai", {}).get("min_sharpness", 225))):
+                    if self._handle_borderline(img, img_path, i, kp, person_box, crop, crop_box, boxes,
+                                               conf, sharpness, is_full_frame, base_row):
+                        accepted_count += 1
+                    continue
                 if bool(sf.get("hard_reject_extreme_blur", True)) and sharpness < min_sharp:
                     self._inc("blurred")
                     reject_path = self._save_reject_crop(img, crop_box, img_path, i, "blurred")
@@ -2997,7 +3170,7 @@ class HighResRunnerSuite:
         print("=" * 72)
         for key in [
             "total_images", "pre_check_rejected", "images_with_person", "processed_crops",
-            "quality_premium", "quality_good", "quality_review", "fallback_saved",
+            "quality_premium", "quality_premium_ai", "quality_good", "quality_review", "fallback_saved",
             "no_person", "too_small", "unsafe_edge", "bad_pose", "blurred",
             "fence_rejected", "low_quality_score", "crop_failed",
             "demoted_partial", "demoted_soft", "partial_body", "truncated_frame", "write_failed", "errors"
