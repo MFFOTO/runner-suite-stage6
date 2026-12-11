@@ -292,7 +292,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # over-sharpening your best frames). Set True to post-process Premium
         # like Good/Review.
         "post_process_premium": False,
-        "jpeg_quality": 97,
+        "jpeg_quality": 95,
         "jpeg_chroma": "444",          # 444 = full colour resolution (sharper coloured edges); 420 = smaller files
         "premium_sharpening": "light", # gentle sharpening of Premium at native resolution; "none" to disable
         "preserve_exif": True,
@@ -1429,7 +1429,7 @@ class HighResRunnerSuite:
 
     def _jpeg_params(self, quality: Optional[int] = None) -> List[int]:
         iq = self.cfg["image_quality"]
-        q = int(quality if quality is not None else iq.get("jpeg_quality", 97))
+        q = int(quality if quality is not None else iq.get("jpeg_quality", 95))
         params = [cv2.IMWRITE_JPEG_QUALITY, q]
         if str(iq.get("jpeg_chroma", "444")) == "444" and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR"):
             params += [cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]
