@@ -285,7 +285,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # face restoration). Default: "upscale" for Premium/Good, nothing for Review
         # (not worth the GPU time); the ENHANCER preset overrides per class.
         "enhance_by_class": {"premium": "upscale", "good": "upscale", "review": "none"},
-        "sharpening": "strong",
+        "sharpening": "medium",
         "denoise": False,
         # Premium crops are selected for already being sharp, so the global
         # denoise + sharpen passes are skipped for them by default (avoids
@@ -1900,6 +1900,29 @@ class HighResRunnerSuite:
     # ------------------------------------------------------------------
     # Output
     # ------------------------------------------------------------------
+    def _ai_upscale_will_run(self, crop: Any, enhance_mode: str) -> bool:
+        if enhance_mode == "none":
+            return False
+        if crop.shape[0] >= int(self.cfg["image_quality"].get("ai_upscaling_limit", 1200)):
+            return False
+        return (self._realesrgan is not None or getattr(self, "_face_restorer", None) is not None
+                or bool(getattr(self, "_sr_ready", False)))
+
+    def _render_final(self, crop: Any, enhance_mode: str, post: bool) -> Any:
+        """Resize to the output size, with optional denoise + sharpen.
+
+        Sharpening is done at the crop's NATIVE resolution, before upscaling:
+        sharpening the enlarged image only amplifies interpolation steps, halos
+        and JPEG artefacts. Exception: when an AI upscaler will run, it gets the
+        unsharpened pixels (it is trained on those) and we sharpen afterwards."""
+        if not post:
+            return self.resize_final(crop, enhance_mode=enhance_mode)
+        if self._ai_upscale_will_run(crop, enhance_mode):
+            final = self.resize_final(crop, enhance_mode=enhance_mode)
+            return self.sharpen_image(self.denoise_image(final))
+        crop = self.sharpen_image(self.denoise_image(crop))
+        return self.resize_final(crop, enhance_mode=enhance_mode)
+
     def resize_final(self, crop: Any, enhance_mode: str = "upscale") -> Any:
         iq = self.cfg["image_quality"]
         cp = self.cfg["crop"]
@@ -2480,13 +2503,11 @@ class HighResRunnerSuite:
                 enhance_mode = str(self.cfg["image_quality"].get("enhance_by_class", {}).get(quality_class, "upscale"))
                 details["enhance_mode"] = enhance_mode
 
-                final = self.resize_final(crop, enhance_mode=enhance_mode)
                 # Premium crops are already sharp; skip the global denoise/sharpen
                 # so the best frames aren't over-processed (override with
                 # image_quality.post_process_premium).
-                if quality_class != "premium" or bool(self.cfg["image_quality"].get("post_process_premium", False)):
-                    final = self.denoise_image(final)
-                    final = self.sharpen_image(final)
+                post = quality_class != "premium" or bool(self.cfg["image_quality"].get("post_process_premium", False))
+                final = self._render_final(crop, enhance_mode, post)
                 out_path = self.write_output(img_path, i, final, sharpness, conf, score, quality_class, subfolder=enhancement_subfolder)
                 if out_path is None:
                     self._inc("write_failed")
@@ -2560,9 +2581,7 @@ class HighResRunnerSuite:
             return
         quality_class = str(cfg.get("save_class", "review"))
         score = 50.0 if quality_class == "review" else 65.0
-        final = self.resize_final(crop)
-        final = self.denoise_image(final)
-        final = self.sharpen_image(final)
+        final = self._render_final(crop, "upscale", True)
         out_path = self.write_output(img_path, 0, final, sharpness, 0.0, score, quality_class, suffix="fullframe")
         if out_path is None:
             self._inc("write_failed")
