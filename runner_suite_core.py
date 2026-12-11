@@ -292,7 +292,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # over-sharpening your best frames). Set True to post-process Premium
         # like Good/Review.
         "post_process_premium": False,
-        "jpeg_quality": 95,
+        "jpeg_quality": 97,
+        "jpeg_chroma": "444",          # 444 = full colour resolution (sharper coloured edges); 420 = smaller files
+        "premium_sharpening": "light", # gentle sharpening of Premium at native resolution; "none" to disable
         "preserve_exif": True,
     },
     "quality_scoring": {
@@ -1425,8 +1427,18 @@ class HighResRunnerSuite:
             return True, "overexposed"
         return False, ""
 
-    def sharpen_image(self, image: Any) -> Any:
-        level = str(self.cfg["image_quality"].get("sharpening", "strong")).lower()
+    def _jpeg_params(self, quality: Optional[int] = None) -> List[int]:
+        iq = self.cfg["image_quality"]
+        q = int(quality if quality is not None else iq.get("jpeg_quality", 97))
+        params = [cv2.IMWRITE_JPEG_QUALITY, q]
+        if str(iq.get("jpeg_chroma", "444")) == "444" and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR"):
+            params += [cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]
+        return params
+
+    def sharpen_image(self, image: Any, level: Optional[str] = None) -> Any:
+        if level is None:
+            level = str(self.cfg["image_quality"].get("sharpening", "medium"))
+        level = str(level).lower()
         amount_map = {"none": 0.0, "light": 0.35, "medium": 0.60, "strong": 0.90}
         amount = float(amount_map.get(level, 0.60))
         if amount <= 0:
@@ -1908,7 +1920,7 @@ class HighResRunnerSuite:
         return (self._realesrgan is not None or getattr(self, "_face_restorer", None) is not None
                 or bool(getattr(self, "_sr_ready", False)))
 
-    def _render_final(self, crop: Any, enhance_mode: str, post: bool) -> Any:
+    def _render_final(self, crop: Any, enhance_mode: str, post: bool, premium_level: Optional[str] = None) -> Any:
         """Resize to the output size, with optional denoise + sharpen.
 
         Sharpening is done at the crop's NATIVE resolution, before upscaling:
@@ -1916,6 +1928,10 @@ class HighResRunnerSuite:
         and JPEG artefacts. Exception: when an AI upscaler will run, it gets the
         unsharpened pixels (it is trained on those) and we sharpen afterwards."""
         if not post:
+            if premium_level:
+                # Premium: no denoise, only a gentle sharpen of the real pixels
+                # at native resolution, then the (interpolating) resize.
+                crop = self.sharpen_image(crop, level=premium_level)
             return self.resize_final(crop, enhance_mode=enhance_mode)
         if self._ai_upscale_will_run(crop, enhance_mode):
             final = self.resize_final(crop, enhance_mode=enhance_mode)
@@ -2069,14 +2085,14 @@ class HighResRunnerSuite:
             f"_c{int(round(conf * 100))}.jpg"
         )
         out_path = out_folder / out_name
-        ok = cv2.imwrite(str(out_path), final, [cv2.IMWRITE_JPEG_QUALITY, int(iq.get("jpeg_quality", 95))])
+        ok = cv2.imwrite(str(out_path), final, self._jpeg_params())
         if not ok:
             return None
         self._copy_exif_without_orientation(src_path, out_path, (final.shape[1], final.shape[0]))
         if not self._jpeg_intact(out_path):
             # Damaged after the EXIF step (or a failed write): rewrite once without EXIF.
             self._warn_once("jpeg-verify", f"{out_path.name} was damaged after writing; rewrote it without EXIF")
-            ok = cv2.imwrite(str(out_path), final, [cv2.IMWRITE_JPEG_QUALITY, int(iq.get("jpeg_quality", 95))])
+            ok = cv2.imwrite(str(out_path), final, self._jpeg_params())
             if not ok or not self._jpeg_intact(out_path):
                 self._warn_once("jpeg-verify-fail", f"could not write a valid JPEG for {out_path.name} (disk or antivirus/sync lock?)")
                 try:
@@ -2507,7 +2523,8 @@ class HighResRunnerSuite:
                 # so the best frames aren't over-processed (override with
                 # image_quality.post_process_premium).
                 post = quality_class != "premium" or bool(self.cfg["image_quality"].get("post_process_premium", False))
-                final = self._render_final(crop, enhance_mode, post)
+                premium_level = None if post else str(self.cfg["image_quality"].get("premium_sharpening", "light"))
+                final = self._render_final(crop, enhance_mode, post, premium_level)
                 out_path = self.write_output(img_path, i, final, sharpness, conf, score, quality_class, subfolder=enhancement_subfolder)
                 if out_path is None:
                     self._inc("write_failed")
@@ -2786,7 +2803,7 @@ class HighResRunnerSuite:
                     enhanced = self._basic_enhance(image)
 
                 out_path = out_folder / img_path.name
-                ok = cv2.imwrite(str(out_path), enhanced, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+                ok = cv2.imwrite(str(out_path), enhanced, self._jpeg_params(jpeg_quality))
                 if ok:
                     self._copy_exif_without_orientation(img_path, out_path, (enhanced.shape[1], enhanced.shape[0]))
                     done += 1
