@@ -61,6 +61,9 @@ if errorlevel 1 (
     python -m pip install --upgrade torch torchvision torchaudio
 ) else (
     echo NVIDIA-GPU erkannt. Installiere PyTorch CUDA 12.8-Version - RTX 50xx braucht cu128.
+    rem Eine CPU-Version mit hoeherer Nummer wuerde pip sonst behalten: vorher entfernen.
+    python -c "import sys, torch; sys.exit(0 if torch.version.cuda else 1)" >nul 2>&1
+    if errorlevel 1 python -m pip uninstall -y torch torchvision torchaudio
     python -m pip install --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 )
 if errorlevel 1 (
@@ -70,7 +73,8 @@ if errorlevel 1 (
 )
 
 echo [4/7] Installiere Runner-Suite-Bibliotheken in der neuesten Version ...
-python -m pip install --upgrade --upgrade-strategy eager -r requirements.txt
+rem Kein "--upgrade-strategy eager": das ersetzt PyTorch CUDA durch die neuere CPU-Version von PyPI.
+python -m pip install --upgrade -r requirements.txt
 if errorlevel 1 (
     echo [FEHLER] Installation aus requirements.txt fehlgeschlagen.
     pause
